@@ -59,14 +59,29 @@ team_t team = {
 #define HDRP(bp) ((char *)(bp) - WSIZE) // 헤더 포인터를 반환
 #define FTRP(bp) ((char *)(bp) + GET_SIZE(HDRP(bp)) - DSIZE)
 
+#define PREV_PTR(bp) ((void **)(bp)) // 포인터의 포인터 타입, 일반적인 주소는 void * 타입
+#define NEXT_PTR(bp) ((void **)(bp + DSIZE))
+
+// PREV/NEXT 접근 매크로 정의
+#define GET_PREV(bp) (*(PREV_PTR(bp)))
+#define GET_NEXT(bp) (*(NEXT_PTR(bp)))
+
+#define SET_PREV(bp, ptr) (*(PREV_PTR(bp)) = (ptr))
+#define SET_NEXT(bp, ptr) (*(NEXT_PTR(bp)) = (ptr))
+
 #define NEXT_BLKP(bp) ((char *)(bp) + GET_SIZE(((char *)(bp) - WSIZE))) // 블록 포인터(첫 번째 페이로드 바이트)를 반환
 #define PREV_BLKP(bp) ((char *)(bp) - GET_SIZE(((char *)(bp) - DSIZE)))
 
 static void *extend_heap(size_t words); 
 static void *find_fit(size_t asize);    
 static void place(void *bp, size_t asize); 
-static void *coalesce(void *bp);        
+static void *coalesce(void *bp);       
+static void insert_block(void *bp);
+static void remove_block(void *bp);
+
 static void *heap_listp;
+static char *root; // 바이트 단위 연산을 위해서 char * 타입으로 선언하기
+
 
 /*
  * mm_init - initialize the malloc package.
@@ -83,6 +98,7 @@ int mm_init(void)
     PUT(heap_listp + (2*WSIZE), PACK(DSIZE, 1)); // Prologue BLock Footer
     PUT(heap_listp + (3*WSIZE), PACK(0, 1)); // Epilogue Block
     heap_listp += (2*WSIZE);
+    root = NULL;
 
     if (extend_heap(CHUNKSIZE/WSIZE) == NULL) {
         return -1;
@@ -108,6 +124,40 @@ static void *extend_heap(size_t words) {
     return coalesce(bp);
 }
 
+// 가용 리스트 관리 함수 구현 (LIFO)
+static void insert_block(void *bp) {
+
+    SET_NEXT(bp, root);
+
+    if (root != NULL) {
+        SET_PREV(root, bp);
+    }
+
+    SET_PREV(bp, NULL);
+
+    root = bp;
+
+}
+
+static void remove_block(void *bp) {
+    void *prev = GET_PREV(bp);
+    void *next = GET_NEXT(bp);
+
+    if (prev != NULL) {
+        SET_NEXT(prev, next);
+    } else {
+        root = next;
+    }
+
+    if (next != NULL) {
+        SET_PREV(next, prev);
+    } 
+
+    // next가 NULL이면
+    // 아무것도 안해도 됨.
+
+}
+
 /*
  * mm_malloc - Allocate a block by incrementing the brk pointer.
  *     Always allocate a block whose size is a multiple of the alignment.
@@ -122,8 +172,8 @@ void *mm_malloc(size_t size) {
         return NULL;
     }
 
-    if (size <= DSIZE) {
-        asize = 2 * DSIZE;
+    if (size <= 2 * DSIZE) { // 16바이트 이하인지 체크
+        asize = 3 * DSIZE; // 24바이트 필요
 
     } else {
         // N으로 나누기 직전에, N-1을 더해줌으로써 나머지가 1이라도 생기면 숫자를 다음 정수로 '밀어 올려' 버리는 것입니다.
@@ -150,8 +200,8 @@ static void *find_fit(size_t asize) {
 
     void *bp;
 
-    for (bp = heap_listp; GET_SIZE(HDRP(bp)) > 0; bp = NEXT_BLKP(bp)) { // 에필로그 블록에 도달하기 전에
-        if (!GET_ALLOC(HDRP(bp)) && (asize <= GET_SIZE(HDRP(bp)))) {
+    for (bp = root;  bp != NULL; bp = GET_NEXT(bp)) { 
+        if (asize <= GET_SIZE(HDRP(bp))) {
             return bp;
         }
     }
@@ -163,12 +213,18 @@ static void place(void *bp, size_t asize) {
     
     size_t csize = GET_SIZE(HDRP(bp)); // 가용 블럭 전체 크기 저장
 
-    if ((csize - asize) >= (2 * DSIZE)) {
+    remove_block(bp); // 할당했으니깐 가용 리스트에서 제거
+
+    if ((csize - asize) >= (3 * DSIZE)) {
         PUT(HDRP(bp), PACK(asize, 1));
         PUT(FTRP(bp), PACK(asize, 1));
-        bp = NEXT_BLKP(bp);
-        PUT(HDRP(bp), PACK(csize - asize, 0));
-        PUT(FTRP(bp), PACK(csize - asize, 0));
+
+
+        void *next_bp = NEXT_BLKP(bp);
+        PUT(HDRP(next_bp), PACK(csize - asize, 0));
+        PUT(FTRP(next_bp), PACK(csize - asize, 0));
+
+        insert_block(next_bp);
 
 
     } else {
@@ -196,25 +252,48 @@ static void *coalesce(void *bp) {
     size_t next_alloc = GET_ALLOC(HDRP(NEXT_BLKP(bp)));
     size_t size = GET_SIZE(HDRP(bp));
 
+    // CASE 1: prev, next 모두 할당됨.
     if (prev_alloc && next_alloc) {
+        insert_block(bp); //
         return bp;
-        
+    
+    // CASE 2: next만 할당됨.
     } else if (prev_alloc && !next_alloc) {
+
+        remove_block(NEXT_BLKP(bp));
+
         size += GET_SIZE(HDRP(NEXT_BLKP(bp)));
         PUT(HDRP(bp), PACK(size, 0));
         PUT(FTRP(bp), PACK(size, 0)); // NEXT_BLKP(bp) X   
 
+        insert_block(bp);
+
+    // CASE 3: prev만 할당됨.
     } else if (!prev_alloc && next_alloc) {
+       
+        remove_block(PREV_BLKP(bp));
+
         size += GET_SIZE(HDRP(PREV_BLKP(bp)));
         PUT(FTRP(bp), PACK(size, 0));   
         PUT(HDRP(PREV_BLKP(bp)), PACK(size, 0));
         bp = PREV_BLKP(bp); 
 
+        insert_block(bp);
+
+    // CASE 4: 모두 가용 상태
     } else {
-        size += GET_SIZE(HDRP(PREV_BLKP(bp))) + GET_SIZE(HDRP(NEXT_BLKP(bp)));        
+
+        remove_block(PREV_BLKP(bp));
+        remove_block(NEXT_BLKP(bp));
+
+        //size = 앞 + 현재 + 뒤
+        size += GET_SIZE(HDRP(PREV_BLKP(bp))) + GET_SIZE(FTRP(NEXT_BLKP(bp)));
+ 
         PUT(HDRP(PREV_BLKP(bp)), PACK(size, 0));
         PUT(FTRP(NEXT_BLKP(bp)), PACK(size, 0));
         bp = PREV_BLKP(bp); 
+
+        insert_block(bp);
     }
 
     return bp;
